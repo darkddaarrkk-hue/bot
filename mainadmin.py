@@ -48,7 +48,7 @@ from telegram.ext import (
 # Set these as environment variables in your hosting dashboard.
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8589867530:AAEUOWplpzhM7UNRgH4dVGRoTFoQK-J-2uY")
 ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_ID", "5643656889") or 0)
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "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")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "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")
 GITHUB_OWNER = os.getenv("GITHUB_OWNER", "darkddaarrkk-hue")
 GITHUB_REPO = os.getenv("GITHUB_REPO", "bot")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
