@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Telegram Bot Hosting Manager
-Python 3.10+
+Python 3.9+
 Run on a Linux VPS/server. Only the configured Telegram admin can use it.
 
 Workflow:
@@ -20,6 +20,12 @@ you trust. This is a lightweight personal manager, not a secure multi-tenant san
 """
 
 import asyncio
+import base64
+import json
+import urllib.error
+import urllib.request
+import urllib.parse
+import venv
 import logging
 import os
 import re
@@ -39,10 +45,16 @@ from telegram.ext import (
 )
 
 # ===================== SETTINGS =====================
-BOT_TOKEN = "8589867530:AAEUOWplpzhM7UNRgH4dVGRoTFoQK-J-2uY"
-ADMIN_ID = 5643656889  # Replace with your numeric Telegram user ID
-BASE_DIR = Path(__file__).resolve().parent / "hosted_projects"
+# Set these as environment variables in your hosting dashboard.
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8589867530:AAEUOWplpzhM7UNRgH4dVGRoTFoQK-J-2uY")
+ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_ID", "5643656889") or 0)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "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")
+GITHUB_OWNER = os.getenv("GITHUB_OWNER", "darkddaarrkk-hue")
+GITHUB_REPO = os.getenv("GITHUB_REPO", "bot")
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
+BASE_DIR = Path(os.getenv("PROJECTS_DIR", str(Path(__file__).resolve().parent / "hosted_projects")))
 MAX_UPLOAD_MB = 40
+GITHUB_PROJECTS_DIR = ""  # Each project folder is created beside mainadmin.py at repository root.
 INSTALL_TIMEOUT_SECONDS = 900
 # ====================================================
 
@@ -56,6 +68,137 @@ log = logging.getLogger("hosting-manager")
 # Runtime process registry. PID files are also written so status survives bot restart.
 PROCESSES: dict[str, subprocess.Popen] = {}
 USER_STATE: dict[int, dict] = {}
+
+
+
+def github_ready() -> bool:
+    return bool(GITHUB_TOKEN and GITHUB_OWNER and GITHUB_REPO and GITHUB_BRANCH)
+
+
+def github_api(method: str, endpoint: str, payload: Optional[dict] = None):
+    if not github_ready():
+        raise RuntimeError("إعداد GitHub غير مكتمل. أضف GITHUB_TOKEN إلى متغيرات بيئة الاستضافة.")
+    url = "https://api.github.com" + endpoint
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Authorization", f"Bearer {GITHUB_TOKEN}")
+    request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    request.add_header("User-Agent", "Telegram-Hosting-Manager")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:1200]
+        raise RuntimeError(f"GitHub API ({exc.code}): {detail}") from exc
+
+
+def github_project_tree() -> list[dict]:
+    ref = github_api("GET", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/git/ref/heads/{GITHUB_BRANCH}")
+    commit_sha = ref["object"]["sha"]
+    commit = github_api("GET", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/git/commits/{commit_sha}")
+    tree = github_api("GET", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/git/trees/{commit['tree']['sha']}?recursive=1")
+    if tree.get("truncated"):
+        raise RuntimeError("مستودع GitHub كبير جدًا لعرض شجرة الملفات كاملة.")
+    return tree.get("tree", [])
+
+
+def github_project_names() -> list[str]:
+    names = set()
+    prefix = (GITHUB_PROJECTS_DIR + "/") if GITHUB_PROJECTS_DIR else ""
+    for item in github_project_tree():
+        path = item.get("path", "")
+        if path.startswith(prefix) and "/" in path[len(prefix):]:
+            part = path[len(prefix):].split("/", 1)[0]
+            if part:
+                names.add(part)
+    return sorted(names)
+
+
+def github_download_project(name: str, destination: Path) -> int:
+    prefix = f"{GITHUB_PROJECTS_DIR}/{safe_name(name)}/" if GITHUB_PROJECTS_DIR else f"{safe_name(name)}/"
+    tree = github_project_tree()
+    files = [item for item in tree if item.get("type") == "blob" and item.get("path", "").startswith(prefix)]
+    if not files:
+        raise RuntimeError("لم يتم العثور على ملفات المشروع في GitHub.")
+    destination.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for item in files:
+        relative = item["path"][len(prefix):]
+        # Reject path traversal and keep the manager limited to Python/dependency text files.
+        target = (destination / relative).resolve()
+        if not str(target).startswith(str(destination.resolve()) + os.sep):
+            continue
+        if Path(relative).suffix.lower() not in {".py", ".txt"}:
+            continue
+        blob = github_api("GET", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/git/blobs/{item['sha']}")
+        content = base64.b64decode(blob.get("content", ""))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        count += 1
+    return count
+
+
+def github_upload_project(name: str, folder: Path) -> int:
+    prefix = f"{GITHUB_PROJECTS_DIR}/{safe_name(name)}" if GITHUB_PROJECTS_DIR else safe_name(name)
+    uploaded = 0
+    for file_path in sorted(folder.rglob("*")):
+        if not file_path.is_file() or file_path.name.startswith("."):
+            continue
+        if any(part in {".venv", "__pycache__"} for part in file_path.relative_to(folder).parts):
+            continue
+        if file_path.name in {"runtime.log"}:
+            continue
+        if file_path.suffix.lower() not in {".py", ".txt"}:
+            continue
+        relative = file_path.relative_to(folder).as_posix()
+        repo_path = f"{prefix}/{relative}"
+        encoded_path = urllib.parse.quote(repo_path, safe="/")
+        content = base64.b64encode(file_path.read_bytes()).decode("ascii")
+        payload = {
+            "message": f"Add/update {relative} in project {safe_name(name)}",
+            "content": content,
+            "branch": GITHUB_BRANCH,
+        }
+        try:
+            existing = github_api("GET", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{encoded_path}?ref={GITHUB_BRANCH}")
+            if existing.get("sha"):
+                payload["sha"] = existing["sha"]
+        except RuntimeError as exc:
+            if "(404)" not in str(exc):
+                raise
+        github_api("PUT", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{encoded_path}", payload)
+        uploaded += 1
+    if uploaded == 0:
+        raise RuntimeError("لا توجد ملفات .py أو .txt لرفعها إلى GitHub.")
+    return uploaded
+
+
+def github_delete_project(name: str) -> int:
+    prefix = f"{GITHUB_PROJECTS_DIR}/{safe_name(name)}/" if GITHUB_PROJECTS_DIR else f"{safe_name(name)}/"
+    tree = github_project_tree()
+    files = [item for item in tree if item.get("type") == "blob" and item.get("path", "").startswith(prefix)]
+    deleted = 0
+    for item in files:
+        encoded_path = urllib.parse.quote(item["path"], safe="/")
+        github_api("DELETE", f"/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{encoded_path}", {
+            "message": f"Delete {item['path']}",
+            "sha": item["sha"],
+            "branch": GITHUB_BRANCH,
+        })
+        deleted += 1
+    return deleted
+
+
+def sync_github_projects() -> None:
+    if not github_ready():
+        log.warning("GitHub is not configured; remote project sync skipped.")
+        return
+    for name in github_project_names():
+        github_download_project(name, project_dir(name))
 
 
 def is_admin(update: Update) -> bool:
@@ -129,6 +272,30 @@ def entry_file(folder: Path) -> tuple[Optional[Path], str]:
     return None, "يوجد أكثر من ملف Python ولا يوجد main.py. أعد رفع main.py أو احذف الملفات الزائدة."
 
 
+
+def project_python(folder: Path) -> Path:
+    env_dir = folder / ".venv"
+    python_path = env_dir / "bin" / "python"
+    if not python_path.exists():
+        venv.EnvBuilder(with_pip=True, clear=False).create(str(env_dir))
+    if not python_path.exists():
+        raise RuntimeError("تعذر إنشاء بيئة Python مستقلة لهذا المشروع.")
+    return python_path
+
+
+async def install_project_requirements(folder: Path, req: Optional[Path]) -> None:
+    if not req:
+        return
+    python_path = await asyncio.to_thread(project_python, folder)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [str(python_path), "-m", "pip", "install", "-r", str(req)],
+        cwd=str(folder), capture_output=True, text=True,
+        timeout=INSTALL_TIMEOUT_SECONDS
+    )
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout)[-3000:])
+
 def requirements_file(folder: Path) -> Optional[Path]:
     # Any uploaded .txt file is treated as the dependency list.
     files = sorted(p for p in folder.glob("*.txt") if p.is_file())
@@ -195,7 +362,18 @@ async def new_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("استخدم: /new اسم_المشروع\nمثال: /new my_bot")
         return
     name = safe_name(" ".join(context.args))
+    if not github_ready():
+        await update.effective_message.reply_text("⚠️ GitHub غير مضبوط. أضف متغير GITHUB_TOKEN وباقي إعدادات GitHub في الاستضافة أولاً.")
+        return
     folder = project_dir(name)
+    try:
+        remote_names = await asyncio.to_thread(github_project_names)
+    except Exception as exc:
+        await update.effective_message.reply_text(f"تعذر الاتصال بمستودع GitHub: {exc}")
+        return
+    if name in remote_names:
+        await update.effective_message.reply_text("اسم المشروع موجود بالفعل في مستودع GitHub. اختر اسمًا آخر.")
+        return
     if folder.exists():
         await update.effective_message.reply_text("هذا المشروع موجود بالفعل. اختر اسمًا آخر أو احذفه أولاً.")
         return
@@ -204,7 +382,7 @@ async def new_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         f"🆕 <b>تم إنشاء المشروع: {name}</b>\n\n"
         "📎 أرسل ملفات <code>.py</code> وملف المكتبات <code>.txt</code>.\n"
-        "يمكنك إرسال عدة ملفات متتالية. بعد الانتهاء اضغط الزر أدناه.",
+        "يمكنك إرسال عدة ملفات متتالية. عند الانتهاء سيرفعها البوت إلى مجلد المشروع في جذر GitHub بجوار mainadmin.py.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ انتهيت من رفع الملفات", callback_data="upload:finish")],
@@ -264,42 +442,40 @@ async def finish_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user_id = update.effective_user.id
     state = USER_STATE.get(user_id)
+    message = update.effective_message or (update.callback_query.message if update.callback_query else None)
     if not state or state.get("mode") != "upload":
-        await update.effective_message.reply_text("لا توجد عملية رفع. استخدم /new اسم_المشروع")
+        if message:
+            await message.reply_text("لا توجد عملية رفع. استخدم /new اسم_المشروع")
         return
     name = state["project"]
     folder = project_dir(name)
     entry, error = entry_file(folder)
     if error:
-        await update.effective_message.reply_text(error)
+        await message.reply_text(error)
         return
 
     req = requirements_file(folder)
     if req:
-        await update.effective_message.reply_text("⏳ جارٍ تثبيت المكتبات من ملف TXT...")
+        await message.reply_text("⏳ جارٍ إنشاء بيئة مستقلة وتثبيت مكتبات المشروع...")
         try:
-            result = await asyncio.to_thread(
-                subprocess.run,
-                [sys.executable, "-m", "pip", "install", "-r", str(req)],
-                cwd=str(folder), capture_output=True, text=True,
-                timeout=INSTALL_TIMEOUT_SECONDS
-            )
-            if result.returncode != 0:
-                tail = (result.stderr or result.stdout)[-3000:]
-                await update.effective_message.reply_text(
-                    "❌ فشل تثبيت المكتبات:\n" + tail
-                )
-                return
+            await install_project_requirements(folder, req)
         except subprocess.TimeoutExpired:
-            await update.effective_message.reply_text("انتهت مهلة تثبيت المكتبات.")
+            await message.reply_text("انتهت مهلة تثبيت المكتبات.")
             return
         except Exception as exc:
-            await update.effective_message.reply_text(f"حدث خطأ أثناء التثبيت: {exc}")
+            await message.reply_text(f"❌ فشل تثبيت مكتبات المشروع:\n{exc}")
             return
 
+    await message.reply_text("☁️ جارٍ رفع ملفات المشروع إلى GitHub...")
+    try:
+        uploaded_count = await asyncio.to_thread(github_upload_project, name, folder)
+    except Exception as exc:
+        await message.reply_text(f"❌ فشل رفع الملفات إلى GitHub: {exc}\nيمكنك إعادة المحاولة بالضغط على إنهاء الرفع مرة أخرى.")
+        return
+
     USER_STATE.pop(user_id, None)
-    await update.effective_message.reply_text(
-        f"✅ المشروع جاهز: {name}\n"
+    await message.reply_text(
+        f"✅ المشروع جاهز وتم رفع {uploaded_count} ملف إلى GitHub: {name}\n"
         f"ملف التشغيل: {entry.name}\n"
         f"ملف المكتبات: {req.name if req else 'لم يتم رفع ملف TXT'}\n\n"
         "استخدم /run لتشغيله."
@@ -496,6 +672,23 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if process_running(name):
             await query.edit_message_text(f"المشروع {name} يعمل بالفعل.")
             return
+        try:
+            await asyncio.to_thread(github_download_project, name, folder)
+        except Exception as exc:
+            await query.edit_message_text(f"تعذر تنزيل أحدث نسخة من GitHub: {exc}")
+            return
+        req = requirements_file(folder)
+        if req:
+            try:
+                await install_project_requirements(folder, req)
+            except Exception as exc:
+                await query.edit_message_text(f"تعذر تثبيت مكتبات المشروع: {exc}")
+                return
+        try:
+            python_exec = await asyncio.to_thread(project_python, folder)
+        except Exception as exc:
+            await query.edit_message_text(f"تعذر تجهيز Python للمشروع: {exc}")
+            return
         entry, error = entry_file(folder)
         if error:
             await query.edit_message_text(error)
@@ -505,7 +698,7 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
             log_handle.write(f"\n\n--- Started {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
             proc = subprocess.Popen(
-                [sys.executable, "-u", str(entry)],
+                [str(python_exec), "-u", str(entry)],
                 cwd=str(folder),
                 stdin=subprocess.DEVNULL,
                 stdout=log_handle,
@@ -539,8 +732,13 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "delete":
         if process_running(name):
             stop_process(name)
+        try:
+            deleted_count = await asyncio.to_thread(github_delete_project, name)
+        except Exception as exc:
+            await query.edit_message_text(f"❌ لم يتم حذف ملفات المشروع من GitHub: {exc}\nلم أحذف النسخة المحلية حتى لا تفقد ملفاتك.")
+            return
         shutil.rmtree(folder, ignore_errors=True)
-        await query.edit_message_text(f"🗑 تم حذف المشروع {name} وملفاته.")
+        await query.edit_message_text(f"🗑 تم حذف المشروع {name} و{deleted_count} ملف من GitHub والنسخة المحلية.")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -548,12 +746,20 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    if BOT_TOKEN == "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE":
-        raise SystemExit("ضع توكن البوت في BOT_TOKEN داخل mainadmin.py")
-    if ADMIN_ID == 123456789:
-        raise SystemExit("ضع رقم Telegram user ID الخاص بك في ADMIN_ID داخل mainadmin.py")
+    if not BOT_TOKEN:
+        raise SystemExit("أضف TELEGRAM_BOT_TOKEN إلى متغيرات بيئة الاستضافة.")
+    if ADMIN_ID <= 0:
+        raise SystemExit("أضف TELEGRAM_ADMIN_ID إلى متغيرات بيئة الاستضافة.")
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    async def post_init(application: Application):
+        if github_ready():
+            try:
+                await asyncio.to_thread(sync_github_projects)
+                log.info("GitHub projects synchronized.")
+            except Exception:
+                log.exception("Initial GitHub project sync failed")
+
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("new", new_project))
     app.add_handler(CommandHandler("finish", finish_upload))
